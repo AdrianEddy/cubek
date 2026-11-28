@@ -53,13 +53,19 @@ pub struct OperandKey {
 
 /// What makes two products want the same kernel.
 ///
-/// `k` and `n` are **exact**: they are a projection's dimensions, fixed by the
-/// model config, so the key space is that architecture's handful of shapes and
-/// anchoring would merge problems whose winners differ. `m` is anchored — it is
-/// the dimension a caller varies freely (batch × sequence), and it is the dimension the
-/// crossovers actually live on, so its buckets are where candidates trade
-/// places. `batches` is anchored for the same reason and is 1 almost
-/// everywhere: `Linear` merges before projecting.
+/// `m` is anchored — it is the dimension a caller varies freely (batch × sequence),
+/// and it is the dimension the crossovers actually live on, so its buckets are where
+/// candidates trade places. `batches` is anchored for the same reason and is 1
+/// almost everywhere: `Linear` merges before projecting.
+///
+/// A float product's `k` and `n` are anchored too, where they are whole vector
+/// lines ([`MatmulTuneKey::bucketed`]). A projection's are fixed by the model
+/// config, but an attention computed as two products carries its sequence length
+/// as the scores' `n` and the weighted sum's `k`, and keyed exactly that is a
+/// tune for every length a caller meets: on a GPU where a tune takes seconds,
+/// minutes of tuning for every new clip or document length. A packed product's
+/// stay exact: its scales group `k` by blocks a bucket's representative would
+/// not keep.
 ///
 /// **The family anchors, not the derive.** cubecl's anchor attribute scales
 /// its base by the autotune level, and that level is set for how close to
@@ -74,9 +80,9 @@ pub struct MatmulTuneKey {
     /// stands for: it decides the vector widths, whether a staged routine can reach a tensor-core
     /// leaf, and what the memory-bound kernels accumulate from.
     elem: ElemType,
-    /// Reduction length.
+    /// Reduction length, anchored as [`Self::bucketed`] says for a float product.
     k: usize,
-    /// Output width.
+    /// Output width, anchored as [`Self::bucketed`] says for a float product.
     pub n: usize,
     /// Rows, anchored to the power of two above them — see `anchored`.
     pub m: usize,
@@ -293,7 +299,24 @@ impl MatmulTuneKey {
     pub fn anchored(extent: usize, max: usize) -> usize {
         extent.next_power_of_two().clamp(1, max)
     }
+
+    /// The extent a float product's `k` or `n` is keyed by: [`anchored`](Self::anchored) as `m`
+    /// is where it is a multiple of [`WHOLE_LINES`], so a bucket's members are read at the same
+    /// vector widths; exact otherwise, an extent no width above one divides being one a model
+    /// fixes (a 257-token sequence, 91 classes) rather than one a caller varies. The autotune
+    /// measures on the call itself, so a bucket's winner is elected on the first call of its `k`
+    /// and `n` a tune meets.
+    pub fn bucketed(extent: usize) -> usize {
+        match extent % WHOLE_LINES == 0 {
+            true => Self::anchored(extent, 8192),
+            false => extent,
+        }
+    }
 }
+
+/// The widest vector line, in elements, any device reads an operand in: an extent this divides
+/// is read at the same widths as the power of two above it.
+pub const WHOLE_LINES: usize = 16;
 
 /// The problem as a candidate list prioritizes a candidate against it: the
 /// extents, the element, and each input as the key states it.
@@ -523,16 +546,25 @@ pub fn create_key(
         }
     };
 
+    let float = !matches!(lhs_kind, OperandKind::Quantized(_))
+        && !matches!(rhs_kind, OperandKind::Quantized(_));
+    let free = |extent: usize| match float {
+        true => MatmulTuneKey::bucketed(extent),
+        false => extent,
+    };
     MatmulTuneKey::new(
         elem,
-        k,
-        n,
+        free(k),
+        free(n),
         MatmulTuneKey::anchored(m, 8192),
         MatmulTuneKey::anchored(batches, 64),
         operand(lhs_meta, lhs_kind, MatmulOperand::Lhs),
         operand(rhs_meta, rhs_kind, MatmulOperand::Rhs),
     )
 }
+
+#[cfg(test)]
+mod bucket_tests;
 
 #[cfg(test)]
 mod tests {
