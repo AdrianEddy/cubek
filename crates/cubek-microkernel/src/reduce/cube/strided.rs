@@ -1,7 +1,7 @@
 use crate::reduce::read::{
     RowsRead, UnitStridedReduceMicrokernel, unit_strided_reduce_microkernel,
 };
-use crate::reduce::{Accumulable, ReduceWorkItem};
+use crate::reduce::{Accumulable, ReduceWorkItem, unrolls_a_walk_of_count};
 use cubecl::tile::Tile;
 use cubecl::tile::space::UnitShare;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -171,7 +171,8 @@ fn stage_partial<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     let operation = item.operation;
     let slots = operation.written_per_row();
     let with_indices = operation.carrier().carries_indices();
-    #[unroll]
+    let unrolled = comptime!(unrolls_a_walk_of_count(slots));
+    #[unroll(unrolled)]
     for slot in 0..slots {
         values[partial * slots + slot] = C::value_line(&acc, slot);
         if with_indices {
@@ -234,7 +235,8 @@ fn staged_partial<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     let slots = operation.written_per_row();
     let with_indices = operation.carrier().carries_indices();
     let mut staged = C::identity(operation.monoid());
-    #[unroll]
+    let unrolled = comptime!(unrolls_a_walk_of_count(slots));
+    #[unroll(unrolled)]
     for slot in 0..slots {
         let index = match with_indices {
             true => indices[partial * slots + slot],
