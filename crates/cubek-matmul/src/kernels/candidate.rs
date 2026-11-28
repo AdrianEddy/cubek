@@ -7,10 +7,50 @@ use crate::kernels::{
     ListedFor, MatmulBlueprint, MatmulRoutine, MatmulRoutinePrepared, MatmulRoutineProblem,
     MatmulTensors, MatmulTuneKey,
 };
+use cubecl::CubeDim;
 use cubecl::std::tensor::TensorHandle;
+use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::routine::{Routine, RoutineCandidate};
+
+/// The most planes' worth of units a measured candidate's cube may hold on a device where a larger
+/// cube does not pay for its tuning: one whose planes are wider than 32 lanes, or one of at most
+/// [`FEW_WORKERS`] compute units.
+///
+/// Settings name their cubes in planes, and were chosen on 32-lane planes (CUDA, Metal, wave32
+/// RDNA). A 64-lane plane doubles every cube's units, and the registers they hold at once. On a
+/// Ryzen 7000's 2-CU Radeon iGPU under Windows' Vulkan driver (wave64), every cube-staged setting
+/// of eight or sixteen planes ran 2-20x slower than the ones of one to four: 0.19-1.56 s a dispatch
+/// of one 14.5 GFLOP `f16` product, against 75-104 ms. The slowest crossed Windows' 2 s
+/// timeout and lost the device in the middle of a tune, and no key's winner, over a whole model
+/// run, had more than four planes. On an Apple M4's 10-core GPU the larger cubes took 46% of a cold
+/// run's tuning, and the best of the cubes of at most four planes was the winner's time at the
+/// median over 126 keys, 3% short of it at worst (5% on an RTX 5090's 69, where tuning is
+/// cheap and nothing is held). So there a candidate past it declines, before compiling anything;
+/// a routine chosen outright still runs it. The unit routine's default, the autotunes' floor, is
+/// within it on every device.
+const SMALL_CUBE_PLANES: u32 = 4;
+
+/// The most compute units a GPU [`SMALL_CUBE_PLANES`] holds the measured cubes on has: a GPU this
+/// small fills its units with cubes of a few planes, and tunes each candidate slowly.
+const FEW_WORKERS: u32 = 16;
+
+/// What a candidate whose cube is past [`SMALL_CUBE_PLANES`] declines with there.
+const CUBE_TOO_LARGE_TO_TUNE: Decline = Decline::Unserved {
+    why: "a measured cube is held to four planes on planes wider than 32 lanes and on a GPU of \
+          few compute units",
+};
+
+/// Whether a candidate launching `cube` on `hw` is measured ([`SMALL_CUBE_PLANES`]).
+fn measured_on(hw: &Hardware, cube: &CubeDim) -> bool {
+    let hardware = &hw.properties.hardware;
+    let held = hardware.plane_size_max > 32
+        || hardware
+            .num_streaming_multiprocessors
+            .is_some_and(|workers| workers <= FEW_WORKERS);
+    !held || cube.num_elems() <= SMALL_CUBE_PLANES * hw.dispatch_plane_size()
+}
 
 /// A float routine at one of its settings, prepared for the device it was listed for: what a
 /// caller that measures the routines races, each problem prepared once by every clone.
@@ -51,8 +91,9 @@ impl<R: Routine + Copy> MatmulRoutineCandidate<R> {
     /// # Errors
     ///
     /// A packed input, which a float routine's settings are not listed for, what the tensors
-    /// decline ([`MatmulTensors::writing_into`], [`MatmulTensors::new`]), and why the routine
-    /// cannot run the product at this setting.
+    /// decline ([`MatmulTensors::writing_into`], [`MatmulTensors::new`]), why the routine
+    /// cannot run the product at this setting, and a cube larger than the device measures
+    /// ([`SMALL_CUBE_PLANES`]).
     pub fn launch<M: MatmulMicrokernel, SM>(&self, call: MatmulCall) -> Result<TensorHandle, String>
     where
         R: MatmulRoutine<M, SM>,
@@ -75,6 +116,9 @@ impl<R: Routine + Copy> MatmulRoutineCandidate<R> {
         };
         let launched = tensors.and_then(|tensors| {
             let (blueprint, grid) = self.candidate.prepare(&tensors.problem())?;
+            if !measured_on(self.candidate.hardware(), &grid.launch.cube_dim) {
+                return Err(CUBE_TOO_LARGE_TO_TUNE);
+            }
             self.routine()
                 .dispatch_into_buffer(&tensors, blueprint, grid)?;
             Ok(match destination {
@@ -93,8 +137,9 @@ where
     R: Routine<Problem = MatmulRoutineProblem, Microkernel = M, Blueprint = MatmulBlueprint<M, SM>>,
 {
     /// The launch this candidate prepares for the problem `key` describes, or `None` where the
-    /// key names a packed input, which a float routine does not read, or the routine declines the
-    /// problem on the device it was listed for.
+    /// key names a packed input, which a float routine does not read, the routine declines the
+    /// problem on the device it was listed for, or its cube is larger than the device measures
+    /// ([`SMALL_CUBE_PLANES`]).
     ///
     /// # Guarantees
     ///
@@ -106,9 +151,13 @@ where
         }
         let problem = MatmulRoutineProblem::from(&key.shape());
         let (blueprint, cube_dim) = self.candidate.launch_of(&problem)?;
-        Some(MatmulRoutinePrepared::new(blueprint, cube_dim))
+        measured_on(self.candidate.hardware(), &cube_dim)
+            .then(|| MatmulRoutinePrepared::new(blueprint, cube_dim))
     }
 }
+
+#[cfg(test)]
+mod cap_tests;
 
 #[cfg(test)]
 mod tests {
@@ -128,7 +177,7 @@ mod tests {
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     /// `hw` offering the `16×16×16` `f16` instruction summed in `f32`.
-    fn offering(hw: Hardware) -> Hardware {
+    pub(super) fn offering(hw: Hardware) -> Hardware {
         devices::offering_cmma(
             hw,
             [MmaConfig {
@@ -143,7 +192,7 @@ mod tests {
     }
 
     /// A key over an `f16` `m × k @ k × n` product of `batch` batches, row-major.
-    fn key(batch: usize, m: usize, n: usize, k: usize) -> MatmulTuneKey {
+    pub(super) fn key(batch: usize, m: usize, n: usize, k: usize) -> MatmulTuneKey {
         MatmulTuneKey::new(
             F16,
             k,
@@ -215,20 +264,37 @@ mod tests {
         assert!(merged.widths.rhs > 1);
     }
 
-    /// On devices a dev machine cannot show: the unit routine, the family's floor, prepares
-    /// everywhere. A CPU holds fewer units a cube than one cube routine's cube of planes, so there
-    /// the cube routine declines, and planes of no single width hold no fragment.
+    /// On devices a dev machine cannot show: the unit routine's default, the family's floor,
+    /// prepares everywhere, and so does each of its other settings but one whose cube is larger
+    /// than the device measures ([`SMALL_CUBE_PLANES`]). A CPU holds fewer units a cube than one
+    /// cube routine's cube of planes, so there the cube routine declines, and planes of no single
+    /// width hold no fragment.
     #[test]
     fn every_device_keeps_the_floor() {
         let key = key(1, 2048, 2048, 2048);
+        let problem = MatmulRoutineProblem::from(&key.shape());
+        let mut few_workers = offering(devices::strix_halo());
+        devices::topology(&mut few_workers).num_streaming_multiprocessors = Some(10);
         for hw in [
             offering(devices::rdna_range()),
             offering(devices::cdna_wave64()),
+            few_workers,
             devices::wgpu_no_subgroups(),
             devices::cpu_12(),
         ] {
-            for unit in MatmulRoutineCandidate::list(UnitRegistersMatmulRoutine, &hw) {
-                assert!(unit.prepared(&key).is_some(), "{}", unit.settings());
+            let units = MatmulRoutineCandidate::list(UnitRegistersMatmulRoutine, &hw);
+            assert!(units[0].prepared(&key).is_some(), "{}", units[0].settings());
+            for unit in units {
+                let (_, cube) = unit
+                    .candidate
+                    .launch_of(&problem)
+                    .expect("the unit routine prepares everywhere");
+                assert_eq!(
+                    unit.prepared(&key).is_some(),
+                    measured_on(&hw, &cube),
+                    "{}",
+                    unit.settings()
+                );
             }
         }
         let cpu = MatmulRoutineCandidate::list(CubeStagedMatmulRoutine, &devices::cpu_12())
