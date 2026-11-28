@@ -1,4 +1,6 @@
-use crate::reduce::{Accumulable, ReduceOperation, ReduceWorkItem, ReduceWrites};
+use crate::reduce::{
+    Accumulable, ReduceOperation, ReduceWorkItem, ReduceWrites, unrolls_a_walk_of_count,
+};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Tile;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -88,7 +90,8 @@ pub(crate) fn unit_lines_write_microkernel<
         "UnitLinesWriteMicrokernel: an output of indices is handed over exactly where they are \
          written beside the values"
     ));
-    #[unroll]
+    let unrolled = comptime!(unrolls_a_walk_of_count(operation.written_per_row()));
+    #[unroll(unrolled)]
     for slot in 0..operation.written_per_row() {
         let line =
             match writes {

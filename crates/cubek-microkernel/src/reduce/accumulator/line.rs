@@ -8,6 +8,10 @@ use cubecl::{self as cubecl, cube, prelude::*};
 pub(crate) type OneIndexed<Acc> = Indexed<Acc, Const<1>>;
 
 /// Whether a walk of `slot_count` slots into as many unrolls: where its steps are within the budget.
+/// Every other pass over a list of that many slots, its fills, copies, loads and stores, unrolls
+/// alike: within the budget the list stays in registers, which a slot picked at run time would move
+/// to memory; past it the list lives in memory, and an unrolled pass only grows the kernel (each
+/// kernel of a `k = 300` reduce took NVIDIA's Vulkan compiler up to 137 s).
 pub(crate) const fn unrolls_a_walk_of_count(slot_count: usize) -> bool {
     slot_count * slot_count <= TOP_K_UNROLL_BUDGET
 }

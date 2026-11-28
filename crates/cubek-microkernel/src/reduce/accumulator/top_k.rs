@@ -56,7 +56,7 @@ impl<Acc: Numeric, N: Size, K: Size> Accumulable<Acc, N> for TopK<Acc, N, K> {
 
         let mut kept_values = Array::new(k);
         let mut kept_indices = Array::new(k);
-        #[unroll]
+        #[unroll(unrolled)]
         for slot in 0..k {
             kept_values[slot] = Vector::new(best.values[slot].extract(0usize));
             kept_indices[slot] = Vector::new(best.indices[slot].extract(0usize));

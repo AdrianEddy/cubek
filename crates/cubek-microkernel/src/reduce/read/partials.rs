@@ -1,5 +1,5 @@
 use crate::reduce::write::{UnitCarrierWriteMicrokernel, unit_carrier_write_microkernel};
-use crate::reduce::{Accumulable, ReduceWorkItem, takes_partial_indices};
+use crate::reduce::{Accumulable, ReduceWorkItem, takes_partial_indices, unrolls_a_walk_of_count};
 use cubecl::tile::Tile;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
@@ -91,10 +91,11 @@ pub(crate) fn unit_partials_reduce_microkernel<
     ));
 
     let value_lines = partials.flat::<Acc, N>();
+    let unrolled = comptime!(unrolls_a_walk_of_count(slots));
     let mut merged = C::identity(monoid);
     for part in 0..parts {
         let mut stored = C::identity(monoid);
-        #[unroll]
+        #[unroll(unrolled)]
         for slot in 0..slots {
             let line = part * slots + slot;
             #[comptime]

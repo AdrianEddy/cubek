@@ -1,4 +1,4 @@
-use crate::reduce::{Accumulable, ReduceWorkItem, takes_partial_indices};
+use crate::reduce::{Accumulable, ReduceWorkItem, takes_partial_indices, unrolls_a_walk_of_count};
 use cubecl::tile::Tile;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
@@ -68,7 +68,8 @@ pub(crate) fn unit_partial_store_microkernel<Acc: Numeric, N: Size, C: Accumulab
         item.operation.carrier()
     ));
 
-    #[unroll]
+    let unrolled = comptime!(unrolls_a_walk_of_count(slots));
+    #[unroll(unrolled)]
     for slot in 0..slots {
         let line = part * slots + slot;
         partials
